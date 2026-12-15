@@ -1,5 +1,19 @@
+# Dependencies (restored by `npm install`)
+node_modules/
+
+# Build output (`npm run build`; deployed with `npm run deploy`)
+dist/
+dist-ssr/
+
+# Caches and tool output
+.vite/
+.cache/
+.eslintcache
+coverage/
+*.tsbuildinfo
+
 # Logs
-logs
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -7,18 +21,29 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
+# Local environment and secrets
+.env
+.env.*
 *.local
 
-# Editor directories and files
+# Local-only project files
+# Test images for `npm run ocr:eval` (keep them locally; the script needs this folder)
+sample_sudoku/
+# Local copy of the previous UI design
+backups/
+# OCR investigation notes and reports
+analysis/
+# Browser-testing screenshots and logs
+.playwright-mcp/
+
+# Editors and OS files
 .vscode/*
 !.vscode/extensions.json
-.idea
-.DS_Store
+.idea/
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
+.DS_Store
+Thumbs.db

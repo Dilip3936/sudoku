@@ -1,0 +1,598 @@
+/* Sudoku: "pencil on a puzzle-book page".
+   One typeface, Recursive, in two voices: printed clues (CASL 0) and your pencilled entries (CASL 1).
+   Paper, graphite ink, blue pencil, a highlighter for the selection and a red pencil for clashes. */
+
+@layer base, layout, components, states;
+
+@font-face {
+  font-family: 'Recursive';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 300 1000;
+  src: url('../../node_modules/@fontsource-variable/recursive/files/recursive-latin-casl-normal.woff2') format('woff2-variations');
+}
+
+@layer base {
+  :root {
+    color-scheme: light dark;
+    /* The settings toggle writes an override into <meta name="color-scheme">; mirror it here. */
+    &:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+    &:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+
+    --paper: light-dark(#eef0ec, #16181d);
+    --sheet: light-dark(#fbfbf8, #1f2229);
+    --ink: light-dark(#1c2230, #e9ebef);
+    --ink-soft: light-dark(#4a5263, #a6acb8);
+    --rule: light-dark(#cfd3cc, #353a46);
+    --box-line: light-dark(#1c2230, #9198a6); /* the heavy 3x3 lines */
+    --pencil: light-dark(#2a55c9, #93b2ff);
+    --highlight: light-dark(#ffe45c, #e8c93d);
+    --on-highlight: #1c2230;
+    --highlight-soft: light-dark(#fff3b8, #3b3620);
+    --peer: light-dark(#f0f2ec, #252931);
+    --clash: light-dark(#c42f27, #ff8478);
+    --clash-soft: light-dark(#fbe4e0, #3c2424);
+    --doubt: light-dark(#a35d00, #f2b54b);
+    --doubt-soft: light-dark(#fdf0d9, #362c1a);
+    --shadow: 0 1px 2px light-dark(rgb(28 34 48 / 0.06), rgb(0 0 0 / 0.3)),
+      0 10px 28px -12px light-dark(rgb(28 34 48 / 0.28), rgb(0 0 0 / 0.6));
+    --radius: 8px;
+    --target: 24px;
+    @media (pointer: coarse) { --target: 44px; }
+
+    --font: 'Recursive', ui-sans-serif, system-ui, sans-serif;
+    font-family: var(--font);
+    font-variation-settings: 'CASL' 0;
+    line-height: 1.5;
+    color: var(--ink);
+    background: var(--paper);
+    accent-color: var(--pencil);
+    caret-color: var(--pencil);
+    scrollbar-color: var(--ink-soft) var(--paper);
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    min-block-size: 100dvh;
+    overflow-wrap: break-word;
+  }
+
+  ::selection { background: var(--highlight); color: var(--on-highlight); }
+
+  h1, h2, p { margin: 0; }
+  h1, h2 { text-wrap: balance; line-height: 1.15; }
+  p { text-wrap: pretty; }
+
+  :where(button, input, select) { font: inherit; color: inherit; }
+  :where(button) { cursor: pointer; }
+  :where(button:disabled) { cursor: not-allowed; }
+
+  :where(a, button, input, select, summary, [tabindex], label:has(> input)):focus-visible {
+    outline: 2px solid var(--pencil);
+    outline-offset: 2px;
+  }
+
+  .visually-hidden {
+    position: absolute !important;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
+@layer layout {
+  .app {
+    container: app / inline-size;
+    max-inline-size: 60rem; /* board + side column, so the header lines up with them */
+    margin-inline: auto;
+    padding: max(0.75rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+      max(2rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding-block: 0.25rem 1rem;
+  }
+
+  .header-actions {
+    display: flex;
+    gap: 0.25rem;
+    margin-inline-start: auto;
+  }
+
+  /* Board and pad share one width: as large as fits the screen, never wider than 36rem. */
+  .play {
+    --board-size: max(min(100%, 36rem, calc(100dvh - 16rem)), min(100%, 19rem));
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+    > * { inline-size: var(--board-size); }
+  }
+
+  .layout {
+    display: grid;
+    gap: 1.75rem;
+    align-items: start;
+  }
+
+  /* Wide screens: board beside the side column, and the page shrinks to fit them so the
+     header lines up with the board's left edge and the side column's right edge. */
+  @media (width > 54rem) {
+    .app { display: grid; justify-content: center; }
+    .play { --board-size: max(min(36rem, calc(100dvh - 16rem)), 19rem); }
+    .layout {
+      grid-template-columns: auto 17rem;
+      column-gap: 4rem;
+    }
+    .side { padding-block-start: 2.6rem; }
+  }
+
+  .side {
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+    min-inline-size: 0;
+    inline-size: min(100%, 36rem);
+    justify-self: center;
+  }
+}
+
+@layer components {
+  /* Header */
+  .wordmark {
+    font-size: clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem);
+    font-weight: 900;
+    font-variation-settings: 'CASL' 1;
+    letter-spacing: -0.035em;
+  }
+
+  .network-note {
+    font-size: 0.8125rem;
+    color: var(--ink-soft);
+  }
+
+  .header-button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-block-size: max(var(--target), 2.5rem);
+    min-inline-size: max(var(--target), 2.5rem);
+    padding-inline: 0.7rem;
+    border: 0;
+    border-radius: var(--radius);
+    background: transparent;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease-out;
+    &:hover:not(:disabled, [aria-disabled]) { background: var(--peer); }
+    &:is(:disabled, [aria-disabled]) { opacity: 0.45; cursor: not-allowed; }
+    &:has(:focus-visible) { outline: 2px solid var(--pencil); outline-offset: 2px; }
+  }
+
+  @container app (inline-size < 30rem) {
+    .header-button { padding-inline: 0.5rem; }
+    .header-label {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+  }
+
+  /* Popovers: the New menu and Settings open from their buttons. */
+  .menu, .sheet {
+    margin: 0;
+    padding: 0.4rem;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--sheet);
+    color: var(--ink);
+    box-shadow: var(--shadow);
+    inset: auto;
+    position-area: bottom span-left;
+    margin-block-start: 0.4rem;
+    position-try-fallbacks: flip-inline;
+    transform-origin: top right;
+
+    &:popover-open {
+      @media (prefers-reduced-motion: no-preference) {
+        animation: pop-open 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.05) both;
+      }
+    }
+  }
+  @supports not (position-area: bottom) {
+    .menu, .sheet { position: fixed; inset: 4rem 1rem auto auto; }
+  }
+  @keyframes pop-open { from { opacity: 0; scale: 0.96; } }
+
+  .menu {
+    min-inline-size: 13rem;
+    hr { margin: 0.35rem 0.5rem; border: 0; border-block-start: 1px solid var(--rule); }
+    button {
+      display: block;
+      inline-size: 100%;
+      min-block-size: var(--target);
+      padding: 0.55rem 0.75rem;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      text-align: start;
+      font-weight: 550;
+      &:hover { background: var(--peer); }
+    }
+  }
+
+  .sheet {
+    inline-size: min(21rem, calc(100vw - 2rem));
+    padding: 1rem;
+    display: none;
+    &:popover-open { display: grid; gap: 1rem; }
+  }
+
+  .field {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    legend { padding: 0; margin-block-end: 0.4rem; font-weight: 650; }
+  }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr 1fr;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius);
+    background: var(--peer);
+    label {
+      display: grid;
+      place-items: center;
+      min-block-size: var(--target);
+      padding: 0.4rem 0.35rem;
+      border-radius: 6px;
+      font-size: 0.875rem;
+      font-weight: 550;
+      text-align: center;
+      cursor: pointer;
+      &:has(:checked) { background: var(--ink); color: var(--paper); }
+      &:has(:focus-visible) { outline: 2px solid var(--pencil); outline-offset: 1px; }
+    }
+    input { position: absolute; opacity: 0; pointer-events: none; }
+  }
+
+  .switch {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    min-block-size: var(--target);
+    cursor: pointer;
+    input {
+      appearance: none;
+      flex: none;
+      position: relative;
+      inline-size: 2.5rem;
+      block-size: 1.5rem;
+      margin: 0;
+      border-radius: 999px;
+      background: var(--rule);
+      cursor: pointer;
+      transition: background-color 0.15s ease-out;
+      &::before {
+        content: '';
+        position: absolute;
+        inset-block-start: 0.1875rem;
+        inset-inline-start: 0.1875rem;
+        inline-size: 1.125rem;
+        block-size: 1.125rem;
+        border-radius: 50%;
+        background: var(--sheet);
+        box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+        transition: translate 0.15s ease-out;
+      }
+      &:checked { background: var(--pencil); }
+      &:checked::before { translate: 1rem 0; }
+      &:disabled { opacity: 0.5; }
+    }
+  }
+
+  .slider {
+    display: grid;
+    gap: 0.35rem;
+    font-size: 0.875rem;
+    color: var(--ink-soft);
+    input { inline-size: 100%; margin: 0; }
+  }
+
+  .sheet-note {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding-block-start: 0.75rem;
+    border-block-start: 1px solid var(--rule);
+    font-size: 0.875rem;
+    color: var(--ink-soft);
+  }
+
+  /* Above the board */
+  .board-bar {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    h2 { font-size: 1.0625rem; font-weight: 650; }
+  }
+  .clock {
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    color: var(--ink-soft);
+  }
+
+  /* The board: thin pencil rules from the 1px gaps, heavy ink box lines drawn on top. */
+  .board {
+    position: relative;
+    container-type: inline-size;
+    display: grid;
+    grid-template: repeat(9, 1fr) / repeat(9, 1fr);
+    gap: 1px;
+    aspect-ratio: 1;
+    border: 2px solid var(--box-line);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--rule);
+    box-shadow: var(--shadow);
+    user-select: none;
+    -webkit-user-select: none;
+
+    &::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      --line: transparent calc(100% / 3 - 1px), var(--box-line) 0 calc(100% / 3 + 1px),
+        transparent 0 calc(200% / 3 - 1px), var(--box-line) 0 calc(200% / 3 + 1px), transparent 0;
+      background: linear-gradient(to right, var(--line)), linear-gradient(to bottom, var(--line));
+    }
+  }
+  .board-row { display: contents; }
+
+  .cell {
+    display: grid;
+    place-items: center;
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+    background: var(--sheet);
+    color: var(--pencil);
+    font-size: 5.4cqi;
+    font-weight: 500;
+    font-variation-settings: 'CASL' 1;
+    line-height: 1;
+    -webkit-tap-highlight-color: transparent;
+    transition: background-color 0.12s ease-out;
+    &:focus-visible { outline: 2px solid var(--pencil); outline-offset: -3px; }
+  }
+
+  /* Number pad: pencil voice, like the entries it makes. */
+  .pad { display: grid; gap: 0.6rem; }
+  .pad-keys {
+    display: grid;
+    grid-template-columns: repeat(9, 1fr);
+    gap: 0.3rem;
+  }
+  .key {
+    display: grid;
+    place-items: center;
+    align-content: center;
+    min-inline-size: 0;
+    min-block-size: 3.4rem;
+    padding: 0.35rem 0 0.25rem;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    background: var(--sheet);
+    color: var(--pencil);
+    font-size: clamp(1.25rem, 0.9rem + 1.6cqi, 1.6rem);
+    font-weight: 550;
+    font-variation-settings: 'CASL' 1;
+    line-height: 1.1;
+    transition: background-color 0.12s ease-out, scale 0.1s ease-out;
+    &:hover:not(:disabled) { background: var(--peer); }
+    &:active:not(:disabled) { scale: 0.95; }
+    &:disabled { opacity: 0.4; }
+    &[data-done] { opacity: 0.3; }
+  }
+  .key-left {
+    font-size: 0.6875rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    font-variation-settings: 'CASL' 0;
+    color: var(--ink-soft);
+  }
+
+  .pad-tools {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.3rem;
+  }
+  .tool {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    min-block-size: max(var(--target), 2.75rem);
+    border: 0;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--ink-soft);
+    font-weight: 600;
+    transition: background-color 0.12s ease-out, color 0.12s ease-out;
+    &:hover:not(:disabled) { background: var(--peer); color: var(--ink); }
+    &:disabled { opacity: 0.4; }
+  }
+
+  /* Status and actions beside (or below) the board */
+  .status { display: grid; gap: 0.75rem; }
+  .progress { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
+  .outcome {
+    font-size: 1.75rem;
+    font-weight: 850;
+    font-variation-settings: 'CASL' 1;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+  .message {
+    font-size: 0.9375rem;
+    &[data-tone='warn'] {
+      padding: 0.7rem 0.85rem;
+      border-radius: var(--radius);
+      background: var(--doubt-soft);
+    }
+  }
+
+  .actions { display: grid; gap: 0.5rem; justify-items: start; }
+  .actions-secondary { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
+
+  .button {
+    min-block-size: max(var(--target), 2.75rem);
+    padding: 0.6rem 1.4rem;
+    border: 1px solid var(--rule);
+    border-radius: var(--radius);
+    background: var(--sheet);
+    font-weight: 650;
+    transition: background-color 0.15s ease-out, scale 0.1s ease-out;
+    &:hover:not(:disabled) { background: var(--peer); }
+    &:active:not(:disabled) { scale: 0.98; }
+    &:disabled { opacity: 0.45; }
+  }
+  .button--primary {
+    min-inline-size: 9rem;
+    border-color: var(--ink);
+    background: var(--ink);
+    color: var(--paper);
+    &:hover:not(:disabled) { background: color-mix(in oklab, var(--ink) 82%, var(--pencil)); }
+  }
+
+  .link-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-block-size: var(--target);
+    padding: 0.25rem 0;
+    border: 0;
+    background: transparent;
+    color: var(--ink-soft);
+    font-weight: 550;
+    &:hover:not(:disabled) { color: var(--ink); text-decoration: underline; text-underline-offset: 0.2em; }
+    &:disabled { opacity: 0.45; }
+  }
+
+  .tip { font-size: 0.875rem; color: var(--ink-soft); }
+
+  /* Scan result */
+  .scan { display: grid; gap: 0.6rem; }
+  .scan-photo {
+    max-inline-size: 100%;
+    max-block-size: 13rem;
+    justify-self: start;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--sheet);
+    object-fit: contain;
+  }
+  .scan-status {
+    display: grid;
+    gap: 0.4rem;
+    font-size: 0.9375rem;
+    &[data-kind='error'] { color: var(--clash); }
+    progress { inline-size: 100%; block-size: 0.375rem; }
+  }
+  .scan-debug {
+    font-size: 0.875rem;
+    color: var(--ink-soft);
+    summary { cursor: pointer; inline-size: fit-content; }
+    &[open] summary { margin-block-end: 0.5rem; }
+  }
+  .scan-cells {
+    display: grid;
+    grid-template-columns: repeat(9, 1fr);
+    gap: 1px;
+    max-inline-size: 16rem;
+    border: 1px solid var(--rule);
+    background: var(--rule);
+    img, span { display: block; inline-size: 100%; aspect-ratio: 1; background: #fff; image-rendering: pixelated; }
+  }
+
+  .drop-overlay {
+    position: fixed;
+    inset: 0.75rem;
+    display: grid;
+    place-items: center;
+    border: 3px dashed var(--pencil);
+    border-radius: 16px;
+    background: color-mix(in oklab, var(--paper) 88%, transparent);
+    pointer-events: none;
+    p { font-size: 1.5rem; font-weight: 800; font-variation-settings: 'CASL' 1; color: var(--pencil); }
+  }
+}
+
+@layer states {
+  .cell {
+    &[data-peer] { background: var(--peer); }
+    &[data-same] { background: var(--highlight-soft); }
+    &[data-given] { color: var(--ink); font-weight: 650; font-variation-settings: 'CASL' 0; }
+    &[data-selected] { background: var(--highlight); color: var(--on-highlight); }
+    /* Clashes: red pencil plus a wavy underline, so colour isn't the only signal. */
+    &[data-conflict] {
+      color: var(--clash);
+      text-decoration: underline wavy var(--clash) 0.06em;
+      text-underline-offset: 0.12em;
+      &:not([data-selected]) { background: var(--clash-soft); }
+      /* On the yellow highlight, red text is too faint: dark ink plus the red underline. */
+      &[data-selected] { color: var(--on-highlight); text-decoration-color: #b3261e; }
+    }
+    /* A digit the scanner wasn't sure about: dashed outline to check against the photo. */
+    &[data-uncertain] {
+      outline: 2px dashed var(--doubt);
+      outline-offset: -4px;
+      &:not([data-selected]) { background: var(--doubt-soft); }
+    }
+  }
+
+  /* The one authored moment: digits appear on the board as the scanner reads them. */
+  .board[data-scanning] .cell {
+    color: var(--ink);
+    font-variation-settings: 'CASL' 0;
+    font-weight: 650;
+    &[data-arrived] {
+      animation: wash 1.1s ease-out both;
+      @media (prefers-reduced-motion: no-preference) {
+        animation: arrive 0.45s cubic-bezier(0.16, 1, 0.3, 1) both, wash 1.1s ease-out both;
+      }
+    }
+  }
+  @keyframes arrive { from { opacity: 0; scale: 1.7; filter: blur(3px); } }
+  @keyframes wash { from { background: var(--highlight); } }
+
+  /* Solved: a highlighter sweep across the board, top-left to bottom-right. */
+  .board[data-won] .cell {
+    color: var(--ink);
+    @media (prefers-reduced-motion: no-preference) {
+      animation: sweep 0.9s ease-out both;
+      animation-delay: calc((var(--r) + var(--c)) * 40ms);
+    }
+  }
+  @keyframes sweep { 35% { background: var(--highlight-soft); } }
+
+  @media (forced-colors: active) {
+    .cell[data-selected] { outline: 3px solid Highlight; outline-offset: -3px; }
+    .board::after { background: none; }
+  }
+}

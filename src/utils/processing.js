@@ -1,310 +1,318 @@
 import { createWorker } from 'tesseract.js';
 
-export async function initOCRWorker() {
-  return await createWorker({
-    workerPath: 'worker.min.js',
-    corePath: 'tesseract-core.wasm.js',
-    langPath: 'eng.traineddata',
-  });
-}
-
-function addBlackBorder(src, thickness = 25) {
-  let dst = new cv.Mat();
-  let color = new cv.Scalar(0, 0, 0, 255);
-  cv.copyMakeBorder(src, dst, thickness, thickness, thickness, thickness, cv.BORDER_CONSTANT, color);
+// NOTE: in the shipped opencv.js, Mat.clone() returns a second handle to the
+// SAME pixel data. Use copyMat() whenever an independent copy is needed.
+function copyMat(src, cv) {
+  const dst = new cv.Mat();
+  src.copyTo(dst);
   return dst;
 }
 
 function orderPoints(pts) {
-  // pts: Array of four [x, y] points 
+  // tl has the smallest x+y, br the largest; tr has the largest x-y, bl the smallest.
   const sum = pts.map(([x, y]) => x + y);
   const diff = pts.map(([x, y]) => x - y);
-
-  const tl = pts[sum.indexOf(Math.min(...sum))]; // top-left
-  const br = pts[sum.indexOf(Math.max(...sum))]; // bottom-right
-
-  const [tr, bl] = pts
-    .filter(p => p !== tl && p !== br)
-    .sort((a, b) => a[1] - b[1]); // sort by y: smaller is top-right
-
-  return [tl, tr, br, bl];
+  return [
+    pts[sum.indexOf(Math.min(...sum))],
+    pts[diff.indexOf(Math.max(...diff))],
+    pts[sum.indexOf(Math.max(...sum))],
+    pts[diff.indexOf(Math.min(...diff))],
+  ];
 }
 
 function fourPointTransform(src, pts, cv) {
   const [tl, tr, br, bl] = orderPoints(pts);
+  const width = Math.round(Math.max(Math.hypot(br[0] - bl[0], br[1] - bl[1]), Math.hypot(tr[0] - tl[0], tr[1] - tl[1])));
+  const height = Math.round(Math.max(Math.hypot(tr[0] - br[0], tr[1] - br[1]), Math.hypot(tl[0] - bl[0], tl[1] - bl[1])));
 
-  const width = Math.round(
-    Math.max(
-      Math.hypot(br[0] - bl[0], br[1] - bl[1]),
-      Math.hypot(tr[0] - tl[0], tr[1] - tl[1])
-    )
-  );
-  const height = Math.round(
-    Math.max(
-      Math.hypot(tr[0] - br[0], tr[1] - br[1]),
-      Math.hypot(tl[0] - bl[0], tl[1] - bl[1])
-    )
-  );
-
-  const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
-    tl[0], tl[1],
-    tr[0], tr[1],
-    br[0], br[1],
-    bl[0], bl[1]
-  ]);
-  const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, [
-    0, 0,
-    width - 1, 0,
-    width - 1, height - 1,
-    0, height - 1
-  ]);
-
+  const srcPts = cv.matFromArray(4, 1, cv.CV_32FC2, [...tl, ...tr, ...br, ...bl]);
+  const dstPts = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, width - 1, 0, width - 1, height - 1, 0, height - 1]);
   const M = cv.getPerspectiveTransform(srcPts, dstPts);
   const warped = new cv.Mat();
-  cv.warpPerspective(
-    src, warped, M, new cv.Size(width, height),
-    cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar()
-  );
-
-  srcPts.delete();
-  dstPts.delete();
-  M.delete();
+  cv.warpPerspective(src, warped, M, new cv.Size(width, height), cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+  srcPts.delete(); dstPts.delete(); M.delete();
   return warped;
 }
 
-function findPuzzleOutline(contours, cv) {
-  let puzzleOutline = null;
-  let maxArea = 0;
+// A usable grid outline must be a reasonably large, convex, roughly square quadrilateral.
+function isPlausibleGrid(approx, cv) {
+  if (approx.rows !== 4 || !cv.isContourConvex(approx)) return false;
+  const pts = [0, 1, 2, 3].map(i => [approx.intAt(i, 0), approx.intAt(i, 1)]);
+  const sides = pts.map((p, i) => Math.hypot(p[0] - pts[(i + 1) % 4][0], p[1] - pts[(i + 1) % 4][1]));
+  return Math.min(...sides) / Math.max(...sides) > 0.5;
+}
+
+// Returns the four corner points of the largest plausible grid outline, or null.
+function findPuzzleOutline(gray, cv) {
+  const blurred = new cv.Mat();
+  const thresh = new cv.Mat();
+  const contours = new cv.MatVector();
+  const hierarchy = new cv.Mat();
+  cv.GaussianBlur(gray, blurred, new cv.Size(7, 7), 3);
+  cv.adaptiveThreshold(blurred, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY_INV, 11, 2);
+  cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+  const minArea = 0.1 * gray.rows * gray.cols;
+  let best = null;
+  let bestArea = minArea;
   for (let i = 0; i < contours.size(); ++i) {
     const cnt = contours.get(i);
     const area = cv.contourArea(cnt, false);
-    if (area > maxArea) {
-      const peri = cv.arcLength(cnt, true);
-      let approx = new cv.Mat();
-      cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
-      if (approx.rows === 4) {
-        if (puzzleOutline) puzzleOutline.delete();
-        puzzleOutline = approx.clone();
-        maxArea = area;
+    if (area > bestArea) {
+      const approx = new cv.Mat();
+      cv.approxPolyDP(cnt, approx, 0.02 * cv.arcLength(cnt, true), true);
+      if (isPlausibleGrid(approx, cv)) {
+        best = [0, 1, 2, 3].map(j => [approx.intAt(j, 0), approx.intAt(j, 1)]);
+        bestArea = area;
       }
       approx.delete();
     }
     cnt.delete();
   }
-  return puzzleOutline;
+  blurred.delete(); thresh.delete(); contours.delete(); hierarchy.delete();
+  return best;
 }
 
+// Larger images are scaled down before processing. Phone photos (12+ MP) gain nothing in
+// accuracy at full size, but are several times slower and can exhaust OpenCV.js memory.
+export const MAX_IMAGE_SIDE = 2000;
 
+// Finds the Sudoku grid and returns a top-down grayscale view of it. Caller owns `warped`.
 export function locatePuzzle(src, cv) {
-  let image = new cv.Mat();
-  image = src.clone();
+  const gray = new cv.Mat();
+  cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  let image = gray;
+  let points = findPuzzleOutline(gray, cv);
 
-  // Create a new Mat object to hold the grayscale image
-  let gray = new cv.Mat();
-
-  // Perform an operation: convert the source image to grayscale
-  cv.cvtColor(image, gray, cv.COLOR_RGBA2GRAY, 0);
-
-  //apply guassian blur
-  let blurred = new cv.Mat();
-
-  //the kernel size must be add and positve due to some symmetric properties
-  let ksize = new cv.Size(7, 7);
-  cv.GaussianBlur(gray, blurred, ksize, 3);
-
-  // converets the picturers to complete white and black with an adaptive threshold
-  let thresh = new cv.Mat();
-  cv.adaptiveThreshold(blurred, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 11, 2);
-
-  //inverting the image
-  cv.bitwise_not(thresh, thresh);
-
-  //find contours in the image
-  let contours = new cv.MatVector();
-  let hierarchy = new cv.Mat();
-  cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-  let puzzleOutline = findPuzzleOutline(contours, cv);
-
-  // if we find no contours , that means we failed to detext the sudoku borders
-  // but i found that adding a black border to the image and then trying again works
-  if (puzzleOutline === null) {
-    image.delete();
-    image = addBlackBorder(src, 25);
-    cv.cvtColor(image, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, blurred, ksize, 3);
-    cv.adaptiveThreshold(blurred, thresh, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, 11, 2);
-    cv.bitwise_not(thresh, thresh);
-
-    cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-    puzzleOutline = findPuzzleOutline(contours, cv);
-
-    // if we still find no contours, we throw an error
-    if (puzzleOutline === null) {
-      gray.delete(); blurred.delete(); thresh.delete(); contours.delete(); hierarchy.delete();
-      throw new Error("Could not find Sudoku puzzle outline.");
-    }
+  // Grids that touch the image edge have no closed outline; a black frame gives them one.
+  if (!points) {
+    image = new cv.Mat();
+    cv.copyMakeBorder(gray, image, 25, 25, 25, 25, cv.BORDER_CONSTANT, new cv.Scalar(0));
+    points = findPuzzleOutline(image, cv);
   }
 
-  // we are extracting the points of the outline
-  let points = [];
-  for (let i = 0; i < 4; ++i) {
-    points.push([
-      puzzleOutline.intAt(i, 0),
-      puzzleOutline.intAt(i, 1),
-    ]);
-  }
-
-  //we are using fourpointtransform to warp the image to a rectangle
-  //that is cropped to the sudoku's border 
-  let puzzle = fourPointTransform(image, points, cv);
-  let warped = fourPointTransform(gray, points, cv);
-
-  //for the opencv data we need to delete the objects manually to prevent memory leaks 
-  //also the app may crash if we don't delete the objects
-  gray.delete(); blurred.delete(); thresh.delete(); contours.delete(); hierarchy.delete();
-  puzzleOutline.delete(); image.delete();
-
-  const result = {
-    puzzle: puzzle,
-    warped: warped,
-  };
-  return result;
+  const warped = points ? fourPointTransform(image, points, cv) : null;
+  if (image !== gray) image.delete();
+  gray.delete();
+  if (!warped) throw new Error('Could not find the Sudoku grid in this image.');
+  return { warped };
 }
 
-//splits the warped image into 81 cells
-export function splitIntoCells(warped, cv) {
-  const height = warped.rows;
-  const width = warped.cols;
-  const cellHeight = Math.floor(height / 9);
-  const cellWidth = Math.floor(width / 9);
-  const cells = [];
-  for (let row = 0; row < 9; row++) {
-    for (let col = 0; col < 9; col++) {
-      const y1 = row * cellHeight;
-      const x1 = col * cellWidth;
-      const roi = new cv.Rect(x1, y1, cellWidth, cellHeight);
-      cells.push(warped.roi(roi).clone());
+// Positions of the 10 grid lines along one axis. A grid line crosses the whole board, so it shows up
+// as a strong peak in the ink profile near where an evenly spaced line would be. Hand-drawn grids
+// can be quite uneven; if no clear peak is found, the even position is used.
+function gridLinePositions(bin, alongX, cv) {
+  const sums = new cv.Mat();
+  cv.reduce(bin, sums, alongX ? 0 : 1, cv.REDUCE_SUM, cv.CV_32S);
+  const profile = sums.data32S;
+  const length = profile.length, step = length / 9;
+  const fullLine = 255 * (alongX ? bin.rows : bin.cols);
+  const positions = [0];
+  for (let k = 1; k < 9; k++) {
+    let best = Math.round(k * step);
+    for (let i = Math.round((k - 0.4) * step); i <= Math.round((k + 0.4) * step); i++) {
+      if (profile[i] > profile[best]) best = i;
+    }
+    positions.push(profile[best] > 0.3 * fullLine ? best : Math.round(k * step));
+  }
+  positions.push(length);
+  sums.delete();
+  return positions;
+}
+
+// Binary image of the board (ink = 255) with long horizontal/vertical grid lines removed,
+// plus the detected grid-line positions.
+function binarizeWithoutGrid(warped, cellW, cellH, cv) {
+  const gray = copyMat(warped, cv);
+  if (cv.mean(gray)[0] < 128) cv.bitwise_not(gray, gray); // light-on-dark boards -> dark ink on light
+  const bin = new cv.Mat();
+  const block = Math.max(3, Math.round(Math.min(cellW, cellH) / 2)) | 1;
+  cv.adaptiveThreshold(gray, bin, 255, cv.ADAPTIVE_THRESH_MEAN_C, cv.THRESH_BINARY_INV, block, 10);
+  // Ink must also be clearly darker than the paper, so pale marks (highlighter, shaded cells)
+  // are not mistaken for digits. The cut-off sits halfway between the board-wide ink/paper split
+  // and the paper itself, which keeps the lighter edges of thin strokes.
+  const dark = new cv.Mat();
+  const split = cv.threshold(gray, dark, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);
+  cv.threshold(gray, dark, (split + cv.mean(gray)[0]) / 2, 255, cv.THRESH_BINARY_INV);
+  cv.bitwise_and(bin, dark, bin);
+  dark.delete();
+  const xs = gridLinePositions(bin, true, cv);
+  const ys = gridLinePositions(bin, false, cv);
+
+  // Grid lines span far more than a digit does, so opening with a ~cell-long kernel keeps only lines.
+  const lines = new cv.Mat();
+  const vertical = new cv.Mat();
+  const hKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(Math.round(cellW * 0.75), 1));
+  const vKernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(1, Math.round(cellH * 0.75)));
+  const grow = cv.Mat.ones(3, 3, cv.CV_8U);
+  cv.morphologyEx(bin, lines, cv.MORPH_OPEN, hKernel);
+  cv.morphologyEx(bin, vertical, cv.MORPH_OPEN, vKernel);
+  cv.bitwise_or(lines, vertical, lines);
+  cv.dilate(lines, lines, grow);
+
+  // Curved (e.g. hand-drawn) lines survive the opening above. They are still part of the one big
+  // connected grid structure, so everything connected to a blob spanning several cells is removed too.
+  const labels = new cv.Mat(), stats = new cv.Mat(), centroids = new cv.Mat();
+  const n = cv.connectedComponentsWithStats(bin, labels, stats, centroids, 8, cv.CV_32S);
+  const isGrid = new Uint8Array(n);
+  for (let i = 1; i < n; i++) isGrid[i] = stats.intAt(i, 2) > 2 * cellW || stats.intAt(i, 3) > 2 * cellH;
+  const lab = labels.data32S, lineData = lines.data;
+  for (let p = 0; p < lab.length; p++) if (isGrid[lab[p]]) lineData[p] = 255;
+  cv.subtract(bin, lines, bin);
+
+  labels.delete(); stats.delete(); centroids.delete();
+  gray.delete(); lines.delete(); vertical.delete(); hKernel.delete(); vKernel.delete(); grow.delete();
+  return { bin, xs, ys };
+}
+
+// Index of the cell (0-8) containing `v`, and how far across that cell it is (0-1).
+function locate(v, lines) {
+  let i = 0;
+  while (i < 8 && v >= lines[i + 1]) i++;
+  return [i, (v - lines[i]) / (lines[i + 1] - lines[i])];
+}
+
+const GLYPH_SIZE = 48; // longest side of the digit in the OCR image
+const CANVAS_SIZE = 80;
+
+// Renders the given components as a black-on-white digit, centred and scaled.
+function renderGlyph(labels, ids, [x0, y0, x1, y1], cv) {
+  const gw = x1 - x0, gh = y1 - y0, stride = labels.cols, lab = labels.data32S;
+  const digit = new cv.Mat(gh, gw, cv.CV_8U, new cv.Scalar(255));
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      if (ids.has(lab[(y + y0) * stride + x + x0])) digit.data[y * gw + x] = 0;
     }
   }
+  const scale = GLYPH_SIZE / Math.max(gw, gh);
+  const sw = Math.max(1, Math.round(gw * scale)), sh = Math.max(1, Math.round(gh * scale));
+  const resized = new cv.Mat();
+  cv.resize(digit, resized, new cv.Size(sw, sh), 0, 0, cv.INTER_AREA);
+  const glyph = new cv.Mat(CANVAS_SIZE, CANVAS_SIZE, cv.CV_8U, new cv.Scalar(255));
+  const roi = glyph.roi(new cv.Rect((CANVAS_SIZE - sw) >> 1, (CANVAS_SIZE - sh) >> 1, sw, sh));
+  resized.copyTo(roi);
+  roi.delete(); resized.delete(); digit.delete();
+  return glyph;
+}
+
+// Finds the digit in each of the 81 cells. Returns an array of glyph Mats (caller owns them),
+// with null for cells judged empty.
+//
+// Ink blobs are found on the whole board and assigned to the cell containing their centre,
+// so a digit that strays over an (uneven, e.g. hand-drawn) cell boundary isn't cut in half.
+// Blobs centred near a cell edge are leftover grid-line fragments and are ignored.
+export function extractDigitCells(warped, cv) {
+  // Enlarge small boards first: thresholding a smoothly upscaled image gives much cleaner digit
+  // shapes than enlarging the tiny binary digit afterwards.
+  const scale = Math.max(1, 48 / (Math.min(warped.cols, warped.rows) / 9));
+  const board = new cv.Mat();
+  cv.resize(warped, board, new cv.Size(0, 0), scale, scale, scale > 1 ? cv.INTER_CUBIC : cv.INTER_NEAREST);
+  const cellW = board.cols / 9, cellH = board.rows / 9;
+  const { bin, xs, ys } = binarizeWithoutGrid(board, cellW, cellH, cv);
+  board.delete();
+  const labels = new cv.Mat(), stats = new cv.Mat(), centroids = new cv.Mat();
+  const n = cv.connectedComponentsWithStats(bin, labels, stats, centroids, 8, cv.CV_32S);
+
+  const found = Array.from({ length: 81 }, () => ({ ids: new Set(), box: [Infinity, Infinity, 0, 0], ink: 0 }));
+  const minArea = Math.max(3, cellW * cellH * 0.002);
+  for (let i = 1; i < n; i++) {
+    const [x, y, w, h, area] = [0, 1, 2, 3, 4].map(j => stats.intAt(i, j));
+    if (area < minArea || w > cellW * 0.9 || h > cellH * 0.9) continue;
+    const [col, fx] = locate(x + w / 2, xs);
+    const [row, fy] = locate(y + h / 2, ys);
+    if (fx < 0.15 || fx > 0.85 || fy < 0.15 || fy > 0.85) continue;
+    const cell = found[row * 9 + col];
+    cell.ids.add(i);
+    cell.ink += area;
+    cell.box = [Math.min(cell.box[0], x), Math.min(cell.box[1], y), Math.max(cell.box[2], x + w), Math.max(cell.box[3], y + h)];
+  }
+
+  const cells = found.map(({ ids, box, ink }) => {
+    const isDigit = ids.size && box[3] - box[1] >= cellH * 0.25 && ink >= cellW * cellH * 0.01;
+    return isDigit ? renderGlyph(labels, ids, box, cv) : null;
+  });
+  bin.delete(); labels.delete(); stats.delete(); centroids.delete();
   return cells;
 }
 
-//converts to black and white and then make the image white text on black background
-export function preprocessCell(cell, cv) {
-  let gray = new cv.Mat();
-  if (cell.channels() === 3 || cell.channels() === 4) {
-    cv.cvtColor(cell, gray, cv.COLOR_RGBA2GRAY);
-  } else {
-    gray = cell.clone();
-  }
-  let cellBin = new cv.Mat();
-  cv.threshold(gray, cellBin, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU);
-  if (cv.mean(cellBin)[0] > 127) {
-    cv.bitwise_not(cellBin, cellBin);
-  }
-  gray.delete();
-  return cellBin;
+export function matToDataUrl(mat, cv) {
+  const canvas = document.createElement('canvas');
+  cv.imshow(canvas, mat);
+  return canvas.toDataURL();
 }
 
-//resizes the cell to a fixed size
-function resizeCell(cell, size = 32, cv) {
-  let dst = new cv.Mat();
-  let dsize = new cv.Size(size, size);
-  cv.resize(cell, dst, dsize, 0, 0, cv.INTER_AREA);
-  return dst;
+// In the browser every OCR file is served by this site (public/tesseract/), so the service worker
+// can keep them for offline use. Node (scripts/ocr-eval.mjs) uses tesseract.js's defaults, which
+// download the same eng model.
+function ocrFileOptions() {
+  if (typeof document === 'undefined') return {};
+  const dir = new URL(`${import.meta.env.BASE_URL}tesseract/`, document.baseURI).href;
+  return {
+    workerPath: dir + 'worker.min.js',
+    corePath: dir, // tesseract.js picks the SIMD or plain build from this folder
+    langPath: dir,
+    gzip: false,
+    cacheMethod: 'none', // the service worker already caches the model
+  };
 }
 
-//cleans borders of the cell that are left over while cutting the cells
-function cleanBorders(cellBin, cv) {
-  let cellClean = cellBin.clone();
-
-  // Pad by 1px on each side so border-touching contours are detected by RETR_EXTERNAL
-  let mask = new cv.Mat();
-  cv.copyMakeBorder(cellBin, mask, 1, 1, 1, 1, cv.BORDER_CONSTANT, new cv.Scalar(0));
-
-  let contours = new cv.MatVector();
-  let hierarchy = new cv.Mat();
-  cv.findContours(mask, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-
-  for (let i = 0; i < contours.size(); i++) {
-    const cnt = contours.get(i);
-    let touchesBorder = false;
-    for (let j = 0; j < cnt.rows; j++) {
-      // Each contour point is stored as (x, y) accessed via intAt(row, col)
-      const x = cnt.intAt(j * 2);     // x-coordinate
-      const y = cnt.intAt(j * 2 + 1); // y-coordinate
-      if (x === 0 || x === mask.cols - 1 || y === 0 || y === mask.rows - 1) {
-        touchesBorder = true;
-        break;
-      }
-    }
-    if (touchesBorder) {
-      // Fill this contour with black (erase it from the cell)
-      cv.drawContours(cellClean, contours, i, new cv.Scalar(0), -1);
-    }
-    cnt.delete();
+// One OCR worker is reused across extractions.
+let workerPromise = null;
+function getWorker() {
+  if (!workerPromise) {
+    workerPromise = (async () => {
+      const worker = await createWorker('eng', 1, ocrFileOptions());
+      await worker.setParameters({
+        tessedit_char_whitelist: '123456789',
+        // "Single word" mode: the "single character" mode (10) returns nothing for many clean 9s and 4s.
+        tessedit_pageseg_mode: '8',
+      });
+      return worker;
+    })();
+    workerPromise.catch(() => { workerPromise = null; });
   }
-
-  // Light erosion to remove remaining 1px border noise
-  let kernel = cv.Mat.ones(2, 2, cv.CV_8U);
-  cv.erode(cellClean, cellClean, kernel);
-
-  contours.delete(); hierarchy.delete(); mask.delete(); kernel.delete();
-  return cellClean;
+  return workerPromise;
 }
 
-
-//combines the above functions to process the cells
-//this is used to prepare the cells for OCR
-export function processCells(cells, cv) {
-  return cells.map(cell => {
-    let cellBin = preprocessCell(cell, cv);
-    let cellClean = cleanBorders(cellBin, cv);
-    cellBin.delete(); // Free intermediate mat
-    let cellResized = resizeCell(cellClean, 32, cv);
-    cellClean.delete(); // Free intermediate mat
-    return cellResized;
-  });
-}
-
-//the main ocr occurs here
-export async function predictDigitsFromCells(cells, cv) {
-  //Convert all cv.Mat cells to image data URLs
-  const cellImages = cells.map(cell => {
-    const canvas = document.createElement('canvas');
-    cv.imshow(canvas, cell);
-    cell.delete(); // Free memory
-    return canvas.toDataURL();
-  });
-
-  //Create & configure a single Tesseract worker
-  const worker = await createWorker('eng');
-  await worker.setParameters({
-    tessedit_char_whitelist: '123456789', // Only recognize digits 1-9
-    tessedit_pageseg_mode: '10',         // Treat the image as a single character
-  });
-
-  // Run OCR on each cell image (one by one)
-  const results = [];
-  for (const [index, img] of cellImages.entries()) {
-    try {
-      const { data: { text } } = await worker.recognize(img);
-      const match = text.trim().match(/[1-9]/);
-      results.push(match ? parseInt(match[0], 10) : 0);
-    } catch (error) {
-      console.error(`Error recognizing cell at index ${index}:`, error);
-      console.log(`Failing image data URL for index ${index}:`, img);
-      results.push(0); // Push a default value for the failed cell
-    }
-  }
-
-  //Terminate the worker to free up resources
+export async function terminateOcrWorker() {
+  if (!workerPromise) return;
+  const worker = await workerPromise;
+  workerPromise = null;
   await worker.terminate();
+}
 
-  //Group the flat results array into a 9x9 Sudoku grid
-  const sudokuGrid = [];
-  for (let i = 0; i < 9; i++) {
-    sudokuGrid.push(results.slice(i * 9, (i + 1) * 9));
+const MIN_CONFIDENCE = 60;
+
+// Reads the digit in each non-empty cell. Returns { grid, uncertain } (both 9x9).
+// A cell is uncertain when it has ink but OCR gave no single digit, or gave one with low confidence.
+// Cells are not deleted here; the caller owns them.
+// `onProgress(done, total, index, digit)` is called after each non-empty cell (digit 0 = unreadable).
+export async function recognizeDigits(cells, cv, toImage = mat => matToDataUrl(mat, cv), onProgress) {
+  const worker = await getWorker();
+  const values = [];
+  const uncertain = [];
+  const total = cells.filter(Boolean).length;
+  let done = 0;
+  for (const cell of cells) {
+    if (!cell) {
+      values.push(0);
+      uncertain.push(false);
+      continue;
+    }
+    let digits = '';
+    let confidence = 0;
+    try {
+      const { data } = await worker.recognize(toImage(cell));
+      digits = data.text.replace(/[^1-9]/g, '');
+      confidence = data.confidence;
+    } catch (error) {
+      console.error('OCR failed for a cell:', error);
+    }
+    const ok = digits.length === 1;
+    values.push(ok ? Number(digits) : 0);
+    uncertain.push(!ok || confidence < MIN_CONFIDENCE);
+    onProgress?.(++done, total, values.length - 1, values[values.length - 1]);
   }
-  return sudokuGrid;
+  const toGrid = arr => Array.from({ length: 9 }, (_, r) => arr.slice(r * 9, r * 9 + 9));
+  return { grid: toGrid(values), uncertain: toGrid(uncertain) };
 }

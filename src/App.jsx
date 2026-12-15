@@ -1,400 +1,377 @@
-// src/App.jsx
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import Board from './components/Board';
-import Controls from './components/Controls';
-import './css/Controls.css';
-import './css/StatusMessages.css';
-import StatusMessage from './components/StatusMessage';
-import { fetchSudokuPuzzle } from './utils/fetchSudoku.js';
 import NumberPad from './components/NumberPad';
-import './css/NumberPad.css';
-import { isValidMove, isBoardComplete, solveSudokuVisual, solveSudoku } from './utils/sudoku';
-import { OpenCvProvider } from 'opencv-react';
-import SudokuOcrUploader from './components/ocr';
-import './css/Ocr.css';
-import './css/App.css';
+import Settings from './components/Settings';
+import Icon from './components/Icon';
+import { useScanner } from './hooks/useScanner';
+import { useOffline } from './hooks/useOffline';
+import {
+  isBoardComplete, countSolutions, solveSudoku, solveSudokuVisual, findConflicts, generatePuzzle,
+} from './utils/sudoku';
+import './css/app.css';
 
-function createBoard(puzzle) {
-  return puzzle.map(row =>
-    row.map(cell => ({
-      value: cell,
-      readOnly: cell !== 0,
-      incorrect: false,
-      animKey: 0
-    }))
-  );
+const EMPTY = Array.from({ length: 9 }, () => Array(9).fill(0));
+const STORAGE_KEY = 'sudoku-game-v2';
+const LEVELS = ['easy', 'medium', 'hard', 'random'];
+const SOURCE_LABELS = {
+  easy: 'Easy puzzle', medium: 'Medium puzzle', hard: 'Hard puzzle',
+  scan: 'Scanned puzzle', custom: 'Your puzzle', blank: 'Entering a puzzle',
+};
+const DEFAULT_SETTINGS = { showConflicts: true, animate: false, delay: 40 };
+
+// A cell is { value, readOnly, uncertain }. Read-only cells are the puzzle's clues.
+function createBoard(puzzle, locked = true) {
+  return puzzle.map(row => row.map(value => ({ value, readOnly: locked && value !== 0, uncertain: false })));
 }
 
+function loadSaved() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (saved?.board?.length === 9) return saved;
+  } catch { /* ignore broken saves */ }
+  const { puzzle } = generatePuzzle('easy'); // first visit: start with something to play
+  return { initialPuzzle: puzzle, board: createBoard(puzzle), locked: true, source: 'easy' };
+}
+
+const formatTime = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
 export default function App() {
-
-  const [initialPuzzle, setInitialPuzzle] = useState(Array.from({ length: 9 }, () => Array(9).fill(0)));
-  const [board, setBoard] = useState(createBoard(initialPuzzle));
-  const [invalidMove, setInvalidMove] = useState(false);
-  const [solveError, setSolveError] = useState('');
-  const [animateSolve, setAnimateSolve] = useState(false);
-  const animationActiveRef = useRef(false);
-  const [delay, setDelay] = useState(0); // Default to 0ms per step
-  const [loading, setLoading] = useState(false);
+  const [saved] = useState(loadSaved);
+  const [initialPuzzle, setInitialPuzzle] = useState(saved.initialPuzzle);
+  const [board, setBoard] = useState(saved.board);
+  const [locked, setLocked] = useState(saved.locked);
+  const [source, setSource] = useState(saved.source ?? 'custom');
+  const [elapsed, setElapsed] = useState(saved.elapsed ?? 0);
+  const [hints, setHints] = useState(saved.hints ?? 0);
+  const [solvedBySolver, setSolvedBySolver] = useState(saved.solvedBySolver ?? false);
+  const [settings, setSettings] = useState({ ...DEFAULT_SETTINGS, ...saved.settings });
+  const [history, setHistory] = useState([]);
+  const [selected, setSelected] = useState({ row: 4, col: 4 });
+  const [message, setMessage] = useState(null); // { tone: 'note' | 'warn', text }
   const [solving, setSolving] = useState(false);
-  const [locked, setLocked] = useState(false);
-  const [difficulty, setDifficulty] = useState('');
-  const [selectedDifficulty, setSelectedDifficulty] = useState('easy'); // Selector state
-  const [focusedCell, setFocusedCell] = useState({ row: 0, col: 0 });
-  const [feedbackEnabled, setFeedbackEnabled] = useState(true);
-  const cellRefs = useRef([]);
-  const [ocrActivated, setOcrActivated] = useState(false);
-  const [pendingOcrFile, setPendingOcrFile] = useState(null);
+  const [scanned, setScanned] = useState(null); // digits arriving while a photo is read
+  const [dragging, setDragging] = useState(false);
+  const animationActive = useRef(false);
+  const delayRef = useRef(settings.delay);
+  delayRef.current = settings.delay;
+  const offline = useOffline();
 
-  const handleSudokuExtracted = (grid) => {
-    animationActiveRef.current = false;
-    setInvalidMove(false);
-    setSolveError('');
-    setLocked(true);
-    setInitialPuzzle(grid);
-    setBoard(createBoard(grid));
-  };
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(
+      { initialPuzzle, board, locked, source, elapsed, hints, solvedBySolver, settings }));
+  }, [initialPuzzle, board, locked, source, elapsed, hints, solvedBySolver, settings]);
 
-  function handleFeedback(rowIdx, colIdx, value = null) {
-    if (!feedbackEnabled) {
-      // Clear feedback if disabled
-      setInvalidMove(false);
-      setSolveError('');
-      setBoard(prevBoard =>
-        prevBoard.map(row =>
-          row.map(cell => ({ ...cell, incorrect: false }))
-        )
-      );
+  const conflicts = findConflicts(board);
+  const hasWon = locked && isBoardComplete(board);
+  const filled = board.flat().filter(c => c.value).length;
+  const busy = solving || scanned !== null;
+
+  // The clock runs while a locked puzzle is being played and the page is visible.
+  useEffect(() => {
+    if (!locked || hasWon || busy) return;
+    const id = setInterval(() => { if (document.visibilityState === 'visible') setElapsed(s => s + 1); }, 1000);
+    return () => clearInterval(id);
+  }, [locked, hasWon, busy]);
+
+  const setSetting = (key, value) => setSettings(s => ({ ...s, [key]: value }));
+
+  // Replaces the whole board, e.g. for a new game or an import. Undo history starts over.
+  function startBoard(puzzle, nextBoard, nextLocked, nextSource, nextMessage = null) {
+    animationActive.current = false;
+    setHistory([]);
+    setInitialPuzzle(puzzle);
+    setBoard(nextBoard);
+    setLocked(nextLocked);
+    setSource(nextSource);
+    setElapsed(0);
+    setHints(0);
+    setSolvedBySolver(false);
+    setMessage(nextMessage);
+  }
+
+  // A change the user can undo.
+  const editBoard = useCallback(update => {
+    setBoard(prev => {
+      const next = update(prev);
+      if (next !== prev) setHistory(h => [...h.slice(-199), prev]);
+      return next;
+    });
+    setMessage(null);
+  }, []);
+
+  const setCellValue = useCallback((row, col, value) => {
+    editBoard(prev => {
+      const cell = prev[row][col];
+      if (cell.readOnly || cell.value === value) return prev;
+      return prev.map((r, ri) => r.map((c, ci) => (ri === row && ci === col ? { ...c, value, uncertain: false } : c)));
+    });
+  }, [editBoard]);
+
+  const select = useCallback((row, col) => setSelected({ row, col }), []);
+
+  function undo() {
+    if (!history.length) return;
+    setBoard(history[history.length - 1]);
+    setHistory(h => h.slice(0, -1));
+    setSolvedBySolver(false);
+  }
+
+  function newPuzzle(level) {
+    document.getElementById('new-menu')?.hidePopover();
+    const { puzzle, difficulty } = generatePuzzle(level);
+    startBoard(puzzle, createBoard(puzzle), true, difficulty);
+  }
+
+  function blankBoard() {
+    document.getElementById('new-menu')?.hidePopover();
+    startBoard(EMPTY, createBoard(EMPTY, false), false, 'blank',
+      { tone: 'note', text: 'Type in the clues from your puzzle, then press Start.' });
+    setSelected({ row: 0, col: 0 });
+  }
+
+  function restart() {
+    animationActive.current = false;
+    editBoard(() => createBoard(initialPuzzle, locked));
+    setSolvedBySolver(false);
+  }
+
+  function toggleLock() {
+    if (locked) {
+      setBoard(prev => prev.map(row => row.map(cell => ({ ...cell, readOnly: false }))));
+      setLocked(false);
+      setMessage({ tone: 'note', text: 'Change any clue, then press Start.' });
       return;
     }
-
-    setBoard(prevBoard => {
-      if (prevBoard[rowIdx][colIdx].readOnly) {
-        setInvalidMove(false);
-        return prevBoard;
-      }
-      // Determine value to check (if not provided, use current cell value)
-      const cellValue = value !== null ? value : prevBoard[rowIdx][colIdx].value;
-      const isValid = cellValue === 0 || isValidMove(prevBoard, rowIdx, colIdx, cellValue);
-
-      if (isValid) {
-        setInvalidMove(false);
-        setSolveError('');
-        return prevBoard.map((row, r) =>
-          row.map((cell, c) =>
-            r === rowIdx && c === colIdx
-              ? { ...cell, incorrect: false }
-              : cell
-          )
-        );
-      } else {
-        setInvalidMove(true);
-        setSolveError('');
-        return prevBoard.map((row, r) =>
-          row.map((cell, c) =>
-            r === rowIdx && c === colIdx
-              ? { ...cell, incorrect: true, animKey: (cell.animKey || 0) + 1 }
-              : cell
-          )
-        );
-      }
+    const solutions = countSolutions(board);
+    if (solutions === 0) {
+      setMessage({ tone: 'warn', text: 'These clues can’t all be right: the puzzle has no solution. Fix the marked cells first.' });
+      return;
     }
-    );
+    const clues = board.map(row => row.map(cell => cell.value));
+    startBoard(clues, createBoard(clues), true, source === 'scan' ? 'scan' : 'custom', solutions > 1
+      ? { tone: 'note', text: 'This puzzle has more than one solution, so the hints may differ from the answer you have in mind.' }
+      : null);
   }
 
-
-  function handleCellFocus(rowIdx, colIdx) {
-    setFocusedCell({ row: rowIdx, col: colIdx });
-    handleFeedback(rowIdx, colIdx);
-  }
-
-  function handleNavigate(direction, currentRow, currentCol) {
-    let newRow = currentRow;
-    let newCol = currentCol;
-
-    if (direction === 'ArrowUp') newRow = Math.max(0, currentRow - 1);
-    if (direction === 'ArrowDown') newRow = Math.min(8, currentRow + 1);
-    if (direction === 'ArrowLeft') newCol = Math.max(0, currentCol - 1);
-    if (direction === 'ArrowRight') newCol = Math.min(8, currentCol + 1);
-
-    if (newRow !== currentRow || newCol !== currentCol) {
-      if (cellRefs.current[newRow] && cellRefs.current[newRow][newCol]) {
-        cellRefs.current[newRow][newCol].focusInput();
-      }
+  function hint() {
+    const solution = solveSudoku(board);
+    if (!solution) {
+      setMessage({ tone: 'warn', text: 'No hint possible: the clues contradict each other.' });
+      return;
     }
+    // Fix the selected cell if it is empty or wrong, otherwise a random empty or wrong cell.
+    const open = [];
+    board.forEach((row, r) => row.forEach((cell, c) => {
+      if (!cell.readOnly && cell.value !== solution[r][c].value) open.push([r, c]);
+    }));
+    if (!open.length) return;
+    const [r, c] = open.find(([r, c]) => r === selected.row && c === selected.col)
+      ?? open[Math.floor(Math.random() * open.length)];
+    setSelected({ row: r, col: c });
+    setCellValue(r, c, solution[r][c].value);
+    setHints(h => h + 1);
   }
 
-  function toggleFeedback() {
-    setFeedbackEnabled(prev => !prev);
-    if (feedbackEnabled) {
-      // If turning off, clear all feedback
-      setInvalidMove(false);
-      setSolveError('');
-      setBoard(prevBoard =>
-        prevBoard.map(row =>
-          row.map(cell => ({ ...cell, incorrect: false }))
-        )
-      );
-    } else {
-      // Optionally, re-run feedback for the currently focused cell
-      const { row, col } = focusedCell;
-      handleFeedback(row, col);
+  async function solve() {
+    if (solving) {
+      animationActive.current = false; // "Stop" while animating
+      return;
     }
-  }
-
-
-  async function handleNewPuzzle() {
-    animationActiveRef.current = false;
-    setInvalidMove(false);
-    setSolveError('');
-    setLocked(true);
-    setLoading(true);
-
-    try {
-      const { puzzle, difficulty: fetchedDifficulty } = await fetchSudokuPuzzle(selectedDifficulty);
-      setInitialPuzzle(puzzle);
-      setBoard(createBoard(puzzle));
-      setDifficulty(fetchedDifficulty); // Set display text
-    } catch (error) {
-      setSolveError(error.message);
-      setDifficulty(''); // Clear on error
-    } finally {
-      setLoading(false);
+    setMessage(null);
+    if (!settings.animate) {
+      const solution = solveSudoku(board);
+      if (!solution) return setMessage({ tone: 'warn', text: 'This puzzle has no solution.' });
+      editBoard(() => solution);
+      setSolvedBySolver(true);
+      return;
     }
-  }
-
-
-  function handleClearAll() {
-    animationActiveRef.current = false; // Stop any animation
-    setBoard(createBoard(Array.from({ length: 9 }, () => Array(9).fill(0))));
-    setInitialPuzzle(Array.from({ length: 9 }, () => Array(9).fill(0)));
-    setInvalidMove(false);
-    setSolveError('');
-    setLocked(false); // Optional: unlock the board for editing
-  }
-
-  function handleCellChange(rowIdx, colIdx, newValue) {
-    setBoard(prevBoard => {
-      setInvalidMove(false);
-      setSolveError('');
-      return prevBoard.map((row, r) =>
-        row.map((cell, c) =>
-          r === rowIdx && c === colIdx
-            ? { ...cell, value: newValue }
-            : { ...cell }
-        )
-      );
-    });
-    handleFeedback(rowIdx, colIdx, newValue);
-  }
-
-  function handleToggleLockPuzzle() {
-    setInvalidMove(false);
-    // Create a deep copy of the current board for checking
-    const workingBoard = board.map(row => row.map(cell => ({ ...cell })));
-    const solution = solveSudoku(workingBoard);
-
-    if (!locked) {
-      // If locking: check if the board is solvable
-      if (solution) {
-        // Lock the puzzle: set readOnly to true for all nonzero cells
-        setBoard(prevBoard =>
-          prevBoard.map(row =>
-            row.map(cell =>
-              cell.value !== 0
-                ? { ...cell, readOnly: true }
-                : { ...cell, readOnly: false }
-            )
-          )
-        );
-        setLocked(true);
-        setSolveError('');
-      } else {
-        // Notify user that the board is not solvable
-        setSolveError('The current puzzle is not solvable. Please correct it before locking.');
-      }
-    } else {
-      // If unlocking: make all cells editable again
-      setBoard(prevBoard =>
-        prevBoard.map(row =>
-          row.map(cell => ({ ...cell, readOnly: false }))
-        )
-      );
-      setLocked(false);
-      setSolveError('');
-    }
-  }
-
-  function handleNumberPadInput(num) {
-    const { row, col } = focusedCell;
-    setBoard(prevBoard =>
-      prevBoard.map((r, ri) =>
-        r.map((cell, ci) =>
-          ri === row && ci === col && !cell.readOnly
-            ? { ...cell, value: num }
-            : cell
-        )
-      )
-    );
-    handleFeedback(row, col, num);
-
-    // Restore browser focus to the input so keyboard works immediately
-    if (cellRefs.current[row] && cellRefs.current[row][col]) {
-      cellRefs.current[row][col].focusInput();
-    }
-  }
-
-  function handleNumberPadClear() {
-    const { row, col } = focusedCell;
-    setBoard(prevBoard =>
-      prevBoard.map((r, ri) =>
-        r.map((cell, ci) =>
-          ri === row && ci === col && !cell.readOnly
-            ? { ...cell, value: 0 }
-            : cell
-        )
-      )
-    );
-    handleFeedback(row, col, 0);
-
-    // Restore browser focus to the input config
-    if (cellRefs.current[row] && cellRefs.current[row][col]) {
-      cellRefs.current[row][col].focusInput();
-    }
-  }
-
-
-  async function handleSolve() {
-    setInvalidMove(false);
-    setSolveError('');
+    setHistory(h => [...h, board]);
+    animationActive.current = true;
     setSolving(true);
-    const workingBoard = board.map(row => row.map(cell => ({ ...cell })));
-
-    if (animateSolve) {
-      animationActiveRef.current = true;
-      const solved = await solveSudokuVisual(workingBoard, setBoard, delay, animationActiveRef);
-      if (!solved) {
-        setSolveError('No solution found for the current board!');
-      }
-    } else {
-      const solution = solveSudoku(workingBoard);
-      if (solution) setBoard(solution);
-      else setSolveError('No solution found for the current board!');
-    }
+    const solved = await solveSudokuVisual(board, setBoard, () => delayRef.current, () => animationActive.current);
+    if (solved) setSolvedBySolver(true);
+    else if (solved === null || animationActive.current) setMessage({ tone: 'warn', text: 'This puzzle has no solution.' });
+    animationActive.current = false;
     setSolving(false);
   }
 
-  function handleReset() {
-    animationActiveRef.current = false;
-    setBoard(createBoard(initialPuzzle)); // <--- Use the last fetched puzzle
-    setInvalidMove(false);
-    setSolveError('');
+  // OCR results are only locked straight away when nothing looks wrong. Otherwise the board stays
+  // editable with doubtful cells marked, so the user can fix them and then press Start.
+  function handleScanned(grid, uncertain) {
+    setScanned(null);
+    const imported = grid.map((row, r) => row.map((value, c) => ({ value, readOnly: false, uncertain: uncertain[r][c] })));
+    const doubtful = uncertain.flat().filter(Boolean).length;
+    // No solution means a digit was misread. More than one can mean a clue was missed, but some
+    // published puzzles really have several, so that only adds a note.
+    const solutions = countSolutions(imported);
+    const several = solutions > 1 ? ' It has more than one solution, so check no clue was missed.' : '';
+    if (doubtful === 0 && solutions > 0) {
+      startBoard(grid, createBoard(grid), true, 'scan', several ? { tone: 'note', text: several.trim() } : null);
+      return;
+    }
+    startBoard(grid, imported, false, 'scan', {
+      tone: 'warn',
+      text: (doubtful ? `Check the ${doubtful} outlined cell${doubtful > 1 ? 's' : ''} against your photo. ` : '') +
+        (solutions === 0 ? 'As read, the puzzle has no solution, so at least one digit is wrong. ' : '') +
+        'Fix any mistakes, then press Start.' + several,
+    });
   }
 
-  const hasWon = isBoardComplete(board);
+  const scanner = useScanner({
+    disabled: solving,
+    onStart: () => setScanned(Array(81).fill(0)),
+    onDigit: (index, digit) => setScanned(s => s && s.map((v, i) => (i === index ? digit : v))),
+    onDone: handleScanned,
+    onError: () => setScanned(null),
+  });
+  const scannerRef = useRef(scanner);
+  scannerRef.current = scanner;
+
+  // Drop an image anywhere on the page to scan it.
+  useEffect(() => {
+    const hasFiles = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
+    const over = e => { if (hasFiles(e)) { e.preventDefault(); setDragging(true); } };
+    const leave = e => { if (!e.relatedTarget) setDragging(false); };
+    const drop = e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setDragging(false);
+      scannerRef.current.scan(e.dataTransfer.files[0]);
+    };
+    addEventListener('dragover', over);
+    addEventListener('dragleave', leave);
+    addEventListener('drop', drop);
+    return () => { removeEventListener('dragover', over); removeEventListener('dragleave', leave); removeEventListener('drop', drop); };
+  }, []);
+
+  const networkNote = !offline.online ? 'Offline' : offline.supported && !offline.ready ? 'Saving for offline use…' : null;
+  const scanStatus = scanner.status;
+
+  let outcome = null;
+  if (hasWon) {
+    outcome = solvedBySolver
+      ? 'Solved by the solver.'
+      : `Solved in ${formatTime(elapsed)}${hints ? ` with ${hints} hint${hints > 1 ? 's' : ''}` : ''}.`;
+  }
 
   return (
-    <div className="app-container">
-      <h1>Sudoku</h1>
+    <div className="app" data-dragging={dragging || undefined}>
+      <header className="header">
+        <h1 className="wordmark">Sudoku</h1>
+        {networkNote && <span className="network-note" role="status">{networkNote}</span>}
+        <nav className="header-actions" aria-label="Puzzle">
+          <button type="button" className="header-button" popoverTarget="new-menu" disabled={busy}>
+            <Icon name="plus" /> <span className="header-label">New</span>
+          </button>
+          <div id="new-menu" popover="auto" className="menu" aria-label="New puzzle">
+            {LEVELS.map(level => (
+              <button key={level} type="button" onClick={() => newPuzzle(level)}>
+                {level === 'random' ? 'Any difficulty' : level[0].toUpperCase() + level.slice(1)}
+              </button>
+            ))}
+            <hr />
+            <button type="button" onClick={blankBoard}>Enter a puzzle by hand</button>
+          </div>
 
-      <div className="main-content">
-        <div className="board-and-ocr-wrapper">
-          <div className="board-column">
-            <div className="board-section">
-              <Board
-                board={board}
-                onCellChange={handleCellChange}
-                onCellFocus={(row, col) => handleCellFocus(row, col)}
-                onNavigate={handleNavigate}
-                focusedCell={focusedCell}
-                cellRefs={cellRefs}
-              />
-              <NumberPad
-                onNumberClick={handleNumberPadInput}
-                onClear={handleNumberPadClear}
-              />
-            </div>
+          <label className="header-button" aria-disabled={scanner.busy || busy || undefined}>
+            <Icon name="camera" /> <span className="header-label">Scan</span>
+            <input type="file" accept="image/*" className="visually-hidden" disabled={scanner.busy || busy}
+              aria-label="Scan a puzzle from a photo"
+              onChange={e => { scanner.scan(e.target.files[0]); e.target.value = ''; }} />
+          </label>
 
-            <div className="controls-container">
-              <Controls
-                onSolve={handleSolve}
-                onReset={handleReset}
-                onNewPuzzle={handleNewPuzzle}
-                animateSolve={animateSolve}
-                setAnimateSolve={setAnimateSolve}
-                delay={delay}
-                setDelay={setDelay}
-                loading={loading}
-                solving={solving}
-                locked={locked}
-                hasWon={hasWon}
-                onToggleLockPuzzle={handleToggleLockPuzzle}
-                onClearAll={handleClearAll}
-                feedbackEnabled={feedbackEnabled}
-                onToggleFeedback={toggleFeedback}
-                selectedDifficulty={selectedDifficulty}
-                setSelectedDifficulty={setSelectedDifficulty}
-              />
+          <Settings settings={settings} setSetting={setSetting} solving={solving} offline={offline} />
+        </nav>
+      </header>
+
+      <main className="layout">
+        <section className="play" aria-label="Puzzle">
+          <div className="board-bar">
+            <h2>{scanned ? 'Reading your photo…' : SOURCE_LABELS[source]}</h2>
+            {locked && !scanned && <span className="clock"><span className="visually-hidden">Time: </span>{formatTime(elapsed)}</span>}
+          </div>
+          <Board
+            board={board}
+            conflicts={settings.showConflicts ? conflicts : null}
+            selected={selected}
+            onSelect={select}
+            onInput={setCellValue}
+            disabled={busy}
+            won={hasWon}
+            editing={!locked}
+            scanned={scanned}
+          />
+          <NumberPad
+            board={board}
+            onNumber={n => setCellValue(selected.row, selected.col, n)}
+            onErase={() => setCellValue(selected.row, selected.col, 0)}
+            onUndo={undo}
+            canUndo={history.length > 0}
+            onHint={hint}
+            hintDisabled={!locked || hasWon}
+            disabled={busy}
+          />
+        </section>
+
+        <aside className="side" aria-label="Status and actions">
+          <div className="status" aria-live="polite">
+            {outcome && <p className="outcome">{outcome}</p>}
+            {!outcome && !scanned && <p className="progress">{locked ? `${filled} of 81 filled` : `${filled} clues entered`}</p>}
+            {!outcome && message && <p className="message" data-tone={message.tone}>{message.text}</p>}
+          </div>
+
+          <div className="actions">
+            {locked
+              ? (
+                <button type="button" className="button button--primary" onClick={solve} disabled={!solving && (hasWon || scanned !== null)}>
+                  {solving ? 'Stop' : 'Solve'}
+                </button>
+              )
+              : (
+                <button type="button" className="button button--primary" onClick={toggleLock} disabled={busy || filled === 0}>
+                  Start
+                </button>
+              )}
+            <div className="actions-secondary">
+              {locked && (
+                <button type="button" className="link-button" onClick={restart} disabled={busy}>
+                  <Icon name="restart" size={16} /> Clear my entries
+                </button>
+              )}
+              {locked && (
+                <button type="button" className="link-button" onClick={toggleLock} disabled={busy}>
+                  <Icon name="pencil" size={16} /> Edit the clues
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="ocr-container">
-            <h2>Fill Sudoku (OCR)</h2>
-            {ocrActivated ? (
-              <OpenCvProvider openCvPath="opencv.js">
-                <SudokuOcrUploader onSudokuExtracted={handleSudokuExtracted} initialFile={pendingOcrFile} />
-              </OpenCvProvider>
-            ) : (
-              // Picking a file here triggers OpenCV to load, then passes the file along
-              <>
-                <div className="file-upload-wrapper">
-                  <div className="custom-file-upload-btn">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                      <polyline points="17 8 12 3 7 8"></polyline>
-                      <line x1="12" y1="3" x2="12" y2="15"></line>
-                    </svg>
-                    Choose Image
+          {(scanStatus || scanner.preview) && (
+            <div className="scan">
+              {scanner.preview && <img src={scanner.preview} alt="The photo being scanned" className="scan-photo" />}
+              {scanStatus && (
+                <p className="scan-status" data-kind={scanStatus.kind} role="status">
+                  {scanStatus.text}
+                  {scanStatus.progress !== undefined && <progress value={scanStatus.progress} max="1" />}
+                </p>
+              )}
+              {scanner.cellImages.length === 81 && (
+                <details className="scan-debug">
+                  <summary>What the scanner saw</summary>
+                  <div className="scan-cells">
+                    {scanner.cellImages.map((src, i) => (src ? <img key={i} src={src} alt="" /> : <span key={i} />))}
                   </div>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={(e) => {
-                      const file = e.target.files[0];
-                      if (file) {
-                        setPendingOcrFile(file);
-                        setOcrActivated(true);
-                      }
-                    }}
-                  />
-                </div>
-                <div className="button-group">
-                  <button className="extract-btn" disabled>
-                    Extract Sudoku Grid
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
+                </details>
+              )}
+            </div>
+          )}
+          {!scanStatus && !scanner.preview && (
+            <p className="tip">Tip: drop or paste a photo of a puzzle anywhere on this page to scan it.</p>
+          )}
+        </aside>
+      </main>
 
-      {invalidMove && (
-        <StatusMessage type="error">
-          Invalid move! That number breaks Sudoku rules.
-        </StatusMessage>
-      )}
-      {solveError && (
-        <StatusMessage type="error">
-          {solveError}
-        </StatusMessage>
-      )}
-      {hasWon && (
-        <StatusMessage type="win">
-          🎉 Congratulations! You solved the puzzle! 🎉
-        </StatusMessage>
-      )}
-
+      {dragging && <div className="drop-overlay" aria-hidden="true"><p>Drop to scan this puzzle</p></div>}
     </div>
   );
-
 }
