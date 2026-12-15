@@ -2,11 +2,21 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // Apply a saved light/dark override before the first paint (avoids a flash of the wrong theme).
+      try { document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem('color-scheme') ?? 'light dark'; } catch {}
+    </script>
+    <meta name="description" content="Play Sudoku, solve any puzzle, or scan one from a photo. Works offline." />
+    <meta name="theme-color" content="#eef0ec" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" href="/sudoku/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/sudoku/icon-192.png" />
     <title>Sudoku</title>
-    <script type="module" crossorigin src="/sudoku/assets/index-D9vFIqL6.js"></script>
-    <link rel="stylesheet" crossorigin href="/sudoku/assets/index-B2aYwKHW.css">
-  </head>
+    <script type="module" crossorigin src="/sudoku/assets/index-DA7t_88h.js"></script>
+    <link rel="stylesheet" crossorigin href="/sudoku/assets/index-Ds2d8jbf.css">
+  <link rel="manifest" href="/sudoku/manifest.webmanifest"></head>
   <body>
     <div id="root"></div>
   </body>
