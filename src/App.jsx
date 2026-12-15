@@ -24,13 +24,20 @@ function createBoard(puzzle, locked = true) {
   return puzzle.map(row => row.map(value => ({ value, readOnly: locked && value !== 0, uncertain: false })));
 }
 
+// Each visit starts a new puzzle of random difficulty, unless the saved game is still in progress
+// (the player has entered digits and it isn't solved yet); settings always carry over.
 function loadSaved() {
+  let saved = null;
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (saved?.board?.length === 9) return saved;
+    saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
   } catch { /* ignore broken saves */ }
-  const { puzzle } = generatePuzzle('easy'); // first visit: start with something to play
-  return { initialPuzzle: puzzle, board: createBoard(puzzle), locked: true, source: 'easy' };
+  if (saved?.board?.length === 9) {
+    const hasEntries = saved.board.flat().some(cell => !cell.readOnly && cell.value);
+    const finished = saved.locked && isBoardComplete(saved.board);
+    if (hasEntries && !finished) return saved;
+  }
+  const { puzzle, difficulty } = generatePuzzle('random');
+  return { initialPuzzle: puzzle, board: createBoard(puzzle), locked: true, source: difficulty, settings: saved?.settings };
 }
 
 const formatTime = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
